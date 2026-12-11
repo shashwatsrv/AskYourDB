@@ -6,7 +6,9 @@ import re
 import io
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
-from app.core import run_query, explain_sql, load_files_to_sqlite, execute_write, get_audit_log
+from app.core import (run_query, explain_sql, load_files_to_sqlite, execute_write, get_audit_log,
+                      configure_audit, can_undo, undo_preview, undo_write)
+from app import audit
 
 MAX_FILES = 5
 MAX_MB = 10
@@ -92,8 +94,36 @@ if "messages" not in st.session_state:
 if "history" not in st.session_state:
     st.session_state.history = []
 
+# --- Audit log store: AUDIT_DB_URL keeps it across restarts; without it, a temp SQLite file ---
+audit_error = None
+try:
+    configure_audit(get_secret("AUDIT_DB_URL"))
+except Exception as e:
+    audit_error = friendly_error(e)
+
+# --- Sign-in: Streamlit's built-in OpenID Connect login, active when secrets have [auth] ---
+def auth_configured() -> bool:
+    try:
+        return "auth" in st.secrets
+    except Exception:
+        return False
+
+AUTH = auth_configured()
+user_id = None
+if AUTH and st.user.get("is_logged_in", False):
+    user_id = st.user.get("email") or st.user.get("sub")
+
 # --- Sidebar ---
 with st.sidebar:
+    if AUTH:
+        if user_id:
+            st.caption(f"Signed in as **{user_id}**")
+            st.button("Sign out", on_click=st.logout)
+        else:
+            provider = get_secret("AUTH_PROVIDER")
+            st.button("Sign in", on_click=(lambda: st.login(provider)) if provider else st.login,
+                      help="Sign in to make changes. Your change log follows your account.")
+        st.divider()
     st.header("Data source")
     source = st.radio("Connect via", ["Postgres", "CSV / XLSX"], index=0)
 
@@ -156,7 +186,9 @@ with st.sidebar:
     # Edits are only offered on the visitor's own data: uploaded files,
     # or a connection string they typed. Never the default demo database.
     edits_enabled = get_secret("ENABLE_EDITS", "false").strip().lower() == "true"
-    can_edit = edits_enabled and bool(db_url) and (source == "CSV / XLSX" or bool(user_db_url))
+    own_data = bool(db_url) and (source == "CSV / XLSX" or bool(user_db_url))
+    login_ok = bool(user_id) or not AUTH
+    can_edit = edits_enabled and own_data and login_ok and not audit_error
     allow_writes = False
     if can_edit:
         allow_writes = st.toggle(
@@ -166,12 +198,17 @@ with st.sidebar:
         )
     elif not edits_enabled:
         st.caption("This deployment is read-only.")
-    elif source == "Postgres":
+    elif audit_error:
+        st.error(f"Edits are off: the audit log is unavailable. {audit_error}")
+    elif not own_data and source == "Postgres":
         st.caption("Edits are off for the shared demo database.")
+    elif not login_ok:
+        st.caption("Sign in to enable edits.")
     if allow_writes:
         st.warning(f"Edits will modify: {describe_target(db_url)}")
     else:
         st.session_state.pop("pending", None)
+        st.session_state.pop("undo_request", None)
 
     st.divider()
     st.header("LLM")
@@ -198,25 +235,45 @@ with st.sidebar:
     st.header("Session")
     st.caption(f"ID: {st.session_state.session_id[:8]}...")
 
-    with st.expander("Change log (this session)"):
-        entries = get_audit_log(session_id=st.session_state.session_id, limit=20)
+    with st.expander("Change log (your account)" if user_id else "Change log (this session)"):
+        try:
+            entries = get_audit_log(session_id=st.session_state.session_id, user_id=user_id, limit=20)
+            st.caption(f"Stored in {audit.store_label()}.")
+        except Exception as e:
+            entries = []
+            st.error(f"Audit log unavailable: {friendly_error(e)}")
         if not entries:
             st.caption("No changes yet.")
         for e in entries:
             rows_txt = f", {e['rows_affected']} row(s)" if e.get("rows_affected") is not None else ""
+            kind_txt = f"UNDO of #{e['undo_of']}" if e["kind"] == "undo" else e["kind"].upper()
             st.markdown(
-                f"**#{e['id']}** {e['kind'].upper()} on `{e['table_name']}`: "
+                f"**#{e['id']}** {kind_txt} on `{e['table_name']}`: "
                 f"**{e['status']}**{rows_txt}"
             )
             st.caption(e["ts"])
             st.code(e["sql"], language="sql")
             if e.get("error"):
                 st.caption(f"Error: {friendly_error(e['error'])}")
+            if e.get("undone_by"):
+                st.caption(f"Undone by #{e['undone_by']}.")
+            elif e["kind"] != "undo" and e["status"] == "committed":
+                ok, why = can_undo(e, st.session_state.session_id, user_id, db_url)
+                if ok and allow_writes:
+                    if st.button(f"Undo #{e['id']}", key=f"undo_btn_{e['id']}"):
+                        st.session_state.pending = None
+                        st.session_state.undo_request = e["id"]
+                        st.rerun()
+                elif ok:
+                    st.caption("Turn on Enable edits to undo this change.")
+                else:
+                    st.caption(f"No undo: {why}")
 
     if st.button("New conversation"):
         st.session_state.session_id = str(uuid.uuid4())
         st.session_state.messages = []
         st.session_state.history = []
+        st.session_state.pop("undo_request", None)
         st.rerun()
 
 title_slot.title("MakeYourDB" if allow_writes else "AskYourDB")
@@ -309,6 +366,7 @@ if pending:
                 expected_total=pv["total"],
                 session_id=st.session_state.session_id,
                 allow_all_rows=needs_all_rows,
+                user_id=user_id,
             )
         st.session_state.pending = None
         if res["ok"]:
@@ -316,6 +374,8 @@ if pending:
             st.session_state.history.append({"role": "user", "content": pending["prompt"]})
             st.session_state.history.append({"role": "assistant", "content": pending["sql"]})
             msg = f"Committed: {res['rows_affected']} row(s) affected (audit #{res['audit_id']})."
+            if res.get("undoable"):
+                msg += " You can undo it from the Change log."
             if source == "CSV / XLSX":
                 refresh_upload_counts(pending["db_url"])
         else:
@@ -323,9 +383,54 @@ if pending:
         st.session_state.messages.append({"role": "assistant", "content": msg, "sql": pending["sql"]})
         st.rerun()
 
+# --- Undo request: preview + confirm ---
+undo_req = st.session_state.get("undo_request")
+if undo_req and allow_writes:
+    entry = audit.get_entry(undo_req)
+    ok, why = can_undo(entry, st.session_state.session_id, user_id, db_url) if entry else (False, "Entry not found.")
+    if not ok:
+        st.session_state.undo_request = None
+        st.warning(f"Cannot undo #{undo_req}: {why}")
+    else:
+        up = undo_preview(entry)
+        undo_typed_needed = entry["kind"] == "insert"   # undoing an INSERT deletes rows
+        with st.container(border=True):
+            st.subheader(f"Undo change #{entry['id']} ({entry['kind'].upper()} on {entry['table_name']})")
+            st.code(entry["sql"], language="sql")
+            st.caption(f"Database: {describe_target(db_url)}")
+            st.info(f"{up['action']}. Each row is checked first; if any was changed since, nothing is undone.")
+            if up["rows"]:
+                st.dataframe(pd.DataFrame(up["rows"]))
+            typed = ""
+            if undo_typed_needed:
+                typed = st.text_input("Type CONFIRM to enable the button", key=f"undo_confirm_{entry['id']}")
+            c1, c2 = st.columns(2)
+            do_undo = c1.button("Confirm undo", type="primary",
+                                disabled=undo_typed_needed and typed.strip() != "CONFIRM")
+            no_undo = c2.button("Keep the change")
+        if no_undo:
+            st.session_state.undo_request = None
+            st.rerun()
+        if do_undo:
+            with st.spinner("Undoing in a transaction..."):
+                res = undo_write(db_url, entry["id"], session_id=st.session_state.session_id,
+                                 user_id=user_id)
+            st.session_state.undo_request = None
+            if res["ok"]:
+                st.session_state.data_version = st.session_state.get("data_version", 0) + 1
+                if source == "CSV / XLSX":
+                    refresh_upload_counts(db_url)
+                msg = (f"Undone: change #{entry['id']} reversed, {res['rows_affected']} row(s) "
+                       f"(audit #{res['audit_id']}).")
+            else:
+                msg = f"Undo not applied, no data was changed ({res['status']}). {friendly_error(res.get('error'))}"
+            st.session_state.messages.append({"role": "assistant", "content": msg})
+            st.rerun()
+
 # --- Input ---
 if prompt := st.chat_input("Ask a question about your data..."):
     st.session_state.pending = None  # a new question discards any unconfirmed change
+    st.session_state.pop("undo_request", None)
     st.session_state.messages.append({"role": "user", "content": prompt})
 
     with st.chat_message("user"):
@@ -388,6 +493,8 @@ if prompt := st.chat_input("Ask a question about your data..."):
                         st.info("Query returned no results.")
 
                     st.caption(f"Confidence: {output['confidence']} · Intent: {output['intent']}")
+                    if output.get("repaired"):
+                        st.caption("The first draft used a table or column that does not exist; it was corrected automatically.")
 
                     if output.get("warning"):
                         st.warning(output["warning"])
