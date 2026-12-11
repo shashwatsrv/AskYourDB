@@ -4,7 +4,7 @@ Ask your database questions in plain English. AskYourDB turns a question into SQ
 
 **Live demos** (same code, two deployments):
 - **AskYourDB**, read-only: https://askurdb.streamlit.app/ (Northwind demo database, or bring your own Postgres / CSV / XLSX)
-- **MakeYourDB**, edits on your own data: https://makeurdb.streamlit.app/ (uploaded files or a connection string you paste; the shared demo database stays read-only)
+- **MakeYourDB**, edits on your own data: https://makeurdb.streamlit.app/ (sign in with Google to edit uploaded files or a connection string you paste; changes are logged and can be undone; the shared demo database stays read-only)
 
 ---
 
@@ -83,11 +83,12 @@ Edits are an opt-in mode (the **Enable edits** switch). Supported statements: `I
 
 **Using it**
 
-1. Open https://makeurdb.streamlit.app/ and upload one or more CSV / XLSX files, or paste your own Postgres connection string.
-2. Turn on **Enable edits** in the sidebar. The app shows which database the edits will modify.
-3. Describe the change in plain English, for example *"set the price of Chai to 20"* or *"delete orders shipped before 1997"*.
-4. Check the preview, then press Confirm (type `CONFIRM` when asked) or Cancel.
-5. Every attempt appears in the sidebar's **Change log**. For uploaded files, download the edited data as CSV, or as one Excel workbook when several files are loaded.
+1. Open https://makeurdb.streamlit.app/ and click **Sign in** at the top of the sidebar (Google account). Without signing in, the app still answers questions but edits stay off.
+2. Upload one or more CSV / XLSX files, or paste your own Postgres connection string.
+3. Turn on **Enable edits** in the sidebar. The app shows which database the edits will modify.
+4. Describe the change in plain English, for example *"set the price of Chai to 20"* or *"delete orders shipped before 1997"*.
+5. Check the preview, then press Confirm (type `CONFIRM` when asked) or Cancel.
+6. Every attempt appears in the sidebar's **Change log**, tied to your account and kept across sessions; committed changes have an **Undo** button. For uploaded files, download the edited data as CSV, or as one Excel workbook when several files are loaded.
 
 **Safety layers**
 
@@ -111,7 +112,7 @@ Before anything changes, every row is compared with the state the original chang
 
 **Where the log is stored.** Set the secret `AUDIT_DB_URL` to any SQLAlchemy URL, for example a small Postgres database, and the log survives restarts and redeploys. Without it, the log is a SQLite file (`ASKYOURDB_AUDIT_DB`, or the OS temp directory by default, which is ephemeral on Streamlit Community Cloud). Use a database separate from the data you edit; the log table (`askyourdb_audit`) is in any case hidden from the model and cannot be queried or edited through the app.
 
-**Sign-in.** When the secrets contain an `[auth]` section, the app uses Streamlit's built-in OpenID Connect login (Google, Microsoft, Auth0, Okta, ...): edits are available only after signing in, every entry records the account's email, and the Change log and Undo follow the account across sessions. Without `[auth]`, edits work as before and are identified by the browser session only.
+**Sign-in.** When the secrets contain an `[auth]` section, the app uses Streamlit's built-in OpenID Connect login (Google, Microsoft, Auth0, Okta, ...): edits are available only after signing in, every entry records the account's email, and the Change log and Undo follow the account across sessions. Without `[auth]`, edits work as before and are identified by the browser session only. The live MakeYourDB deployment uses Google sign-in and keeps its log in a separate Postgres database (`AUDIT_DB_URL`).
 
 ```toml
 # .streamlit/secrets.toml
@@ -174,7 +175,7 @@ The deployed app is deliberately lightweight so it runs on a free tier. The Fast
 - **Ambiguous wording gets an interpretation.** "Most expensive product" can mean highest unit price or highest total spend. The model picks one. Be specific for exact results.
 - **Confidence is a heuristic**, not a calibrated probability. Validity is always 1.0 at scoring time because invalid queries return earlier.
 - **Ollama mode works only when run locally.**
-- **Sign-in and a persistent log are opt-in.** Without `[auth]` and `AUDIT_DB_URL`, edits are identified by browser session and the log is ephemeral on Streamlit Community Cloud.
+- **Sign-in and a persistent log are opt-in per deployment.** The live MakeYourDB app has both. A deployment without `[auth]` and `AUDIT_DB_URL` identifies edits by browser session, and its log is ephemeral on Streamlit Community Cloud.
 - **Undo has limits.** It is unavailable for Postgres tables without a primary key, key-changing updates, cascading deletes and changes over 1000 rows, and it does not know about side effects of database triggers.
 - **The model can misread a request.** The preview and confirmation are the control. The app checks that columns exist but not `NOT NULL`; the database rejects bad writes and the transaction rolls back.
 - **Not tested:** several users editing the same data at once.
